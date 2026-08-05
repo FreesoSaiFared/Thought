@@ -1,0 +1,73 @@
+name: Stage yt-dlp through gh-proxy
+
+on:
+  push:
+    branches:
+      - vm-stage/yt-dlp-cookie-20260805
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve upstream revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/yt-dlp/yt-dlp.git refs/heads/master | cut -f1)"
+          test -n "$sha"
+          echo "YT_DLP_SHA=$sha" >> "$GITHUB_ENV"
+          echo "$sha" > upstream-commit.txt
+
+      - name: Download source through gh-proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://gh-proxy.com/https://github.com/yt-dlp/yt-dlp/archive/${YT_DLP_SHA}.zip"
+          printf '%s\n' "$url" > gh-proxy-url.txt
+          curl --fail --location --retry 5 --retry-all-errors \
+            --connect-timeout 20 --max-time 600 \
+            "$url" -o yt-dlp-source.zip
+          test -s yt-dlp-source.zip
+          unzip -tq yt-dlp-source.zip
+          sha256sum yt-dlp-source.zip > yt-dlp-source.zip.sha256
+
+      - name: Extract and record cookie implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          unzip -q yt-dlp-source.zip -d extracted
+          root="$(find extracted -mindepth 1 -maxdepth 1 -type d | head -1)"
+          test -n "$root"
+          mv "$root" artifact/yt-dlp
+          cp upstream-commit.txt gh-proxy-url.txt yt-dlp-source.zip.sha256 artifact/
+          cp artifact/yt-dlp/LICENSE artifact/YT_DLP_LICENSE
+          test -f artifact/yt-dlp/yt_dlp/cookies.py
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('artifact/yt-dlp/yt_dlp/cookies.py').read_text(encoding='utf-8')
+          needles = [
+              'load_cookies', 'extract_cookies_from_browser',
+              '_extract_chrome_cookies', '_extract_firefox_cookies',
+              'LinuxChromeCookieDecryptor', 'MacChromeCookieDecryptor',
+              'WindowsChromeCookieDecryptor', '_get_linux_keyring_password',
+          ]
+          missing = [n for n in needles if n not in src]
+          if missing:
+              raise SystemExit(f'missing expected cookie symbols: {missing}')
+          Path('artifact/COOKIE_SOURCE_SYMBOLS.txt').write_text('\n'.join(needles) + '\n', encoding='utf-8')
+          PY
+          (cd artifact && find . -type f -print0 | sort -z | xargs -0 sha256sum) > artifact/SHA256SUMS
+
+      - name: Upload staged repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: yt-dlp-gh-proxy-source
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6
